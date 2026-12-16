@@ -1,0 +1,135 @@
+name: Synthetic aggregate and fresh VM checkpoint CI
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  stage:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      checkpoint: ${{ steps.stage.outputs.checkpoint }}
+      sha: ${{ steps.stage.outputs.sha }}
+      boot: ${{ steps.stage.outputs.boot }}
+    steps:
+      - name: Test aggregate cgroup controls and stage synthetic checkpoint
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker info --format '{{.CgroupVersion}}')" = 2
+          image=python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          timeout 90s docker pull --quiet "$image"
+          d=$(mktemp -d)
+          chmod 755 "$d"
+          trap 'docker rm -f aggregate-smoke aggregate-config >/dev/null 2>&1 || true; rm -rf "$d"' EXIT
+          cat >"$d/probe.py" <<'PY'
+          import errno,json,os,pathlib,subprocess,sys,time,socket
+          C=pathlib.Path('/sys/fs/cgroup')
+          def stat(name,key):
+              return int(dict(x.split() for x in (C/name).read_text().splitlines())[key])
+          def launch(src):
+              return subprocess.Popen([sys.executable,'-IB','-c',src],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          def boundary():
+              assert set(os.listdir('/sys/class/net'))=={'lo'}
+              assert not pathlib.Path('/var/run/docker.sock').exists()
+              assert not os.access('/probe.py',os.W_OK)
+              assert not os.access(str(C/'memory.max'),os.W_OK)
+              assert not (set(os.environ)-{'PATH','LC_CTYPE'})
+          def aggregate():
+              boundary()
+              assert (C/'memory.max').read_text().strip()==str(128*1024**2)
+              assert (C/'memory.swap.max').read_text().strip()=='0'
+              assert (C/'pids.max').read_text().strip()=='16'
+              q,p=map(int,(C/'cpu.max').read_text().split()); assert q*2==p
+              count=stat('cpu.stat','nr_throttled')
+              before=stat('cpu.stat','usage_usec')
+              busy=[launch('import time\nt=time.monotonic()+1.4\nwhile time.monotonic()<t: pass') for _ in range(2)]
+              assert all(x.wait(timeout=5)==0 for x in busy)
+              after=stat('cpu.stat','usage_usec')
+              throttled=stat('cpu.stat','nr_throttled')-count
+              assert throttled>0 and 0<after-before<1_400_000
+              base=stat('memory.events','oom_kill')
+              mem=[launch("import time; x=bytearray(82*1024**2); time.sleep(2)") for _ in range(2)]
+              result=[x.wait(timeout=5) for x in mem]
+              assert -9 in result and stat('memory.events','oom_kill')>base
+              base=stat('pids.events','max')
+              procs=[]
+              try:
+                  try:
+                      for i in range(20):procs.append(launch('import time; time.sleep(8)'))
+                  except OSError as exc:
+                      assert exc.errno==errno.EAGAIN
+                  assert stat('pids.events','max')>base
+              finally:
+                  for x in procs:x.kill()
+                  for x in procs:x.wait(timeout=3)
+              print(json.dumps({'cpu_usec':after-before,'throttled_periods':throttled,'memory_children':result,'pid_children_before_denial':len(procs)}))
+          def envelope():
+              boundary()
+              q,p=map(int,(C/'cpu.max').read_text().split())
+              assert len(os.sched_getaffinity(0))==4 and q==4*p
+              assert (C/'memory.max').read_text().strip()==str(8*1024**3)
+              assert (C/'memory.swap.max').read_text().strip()=='0'
+              assert (C/'pids.max').read_text().strip()=='64'
+              fs=os.statvfs('/scratch'); assert fs.f_blocks*fs.f_frsize==1024**3
+              print('FULL CONFIG: 4 CPUs, 8 GiB no swap, 64 tasks, 1 GiB scratch')
+          if sys.argv[1:] == ['aggregate']:aggregate()
+          elif sys.argv[1:] == ['envelope']:envelope()
+          else: raise SystemExit(2)
+          PY
+          caps=(--pull=never --rm --init --network none --ipc none --cgroupns private --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --mount "type=bind,source=$d/probe.py,target=/probe.py,readonly")
+          timeout 25s docker run --name aggregate-smoke "${caps[@]}" --cpus .5 --memory 128m --memory-swap 128m --pids-limit 16 --tmpfs /scratch:rw,noexec,nosuid,nodev,size=4m,mode=1777 "$image" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -IB /probe.py aggregate
+          timeout 15s docker run --name aggregate-config "${caps[@]}" --cpus 4 --memory 8g --memory-swap 8g --pids-limit 64 --tmpfs /scratch:rw,noexec,nosuid,nodev,size=1g,mode=1777 "$image" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -IB /probe.py envelope
+          python3 - <<'PY'
+          import hashlib, os, pathlib, secrets
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'synthetic-ci-checkpoint.bin'
+          with p.open('xb') as f:
+              f.write(b'SYNTHETIC-CI-CHECKPOINT-V1\n'+secrets.token_bytes(16))
+              f.flush()
+              os.fsync(f.fileno())
+          raw=p.read_bytes()
+          boot=hashlib.sha256(pathlib.Path('/proc/sys/kernel/random/boot_id').read_bytes()).hexdigest()
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print('checkpoint='+raw.hex(), 'sha='+hashlib.sha256(raw).hexdigest(), 'boot='+boot, sep='\n', file=out)
+          print('STAGED: synthetic bytes only; no receipt or artifact storage')
+          PY
+  resume:
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Validate boot identity and restore exactly the staged bytes
+        shell: bash
+        env:
+          CHECKPOINT: ${{ needs.stage.outputs.checkpoint }}
+          DIGEST: ${{ needs.stage.outputs.sha }}
+          PREVIOUS_BOOT: ${{ needs.stage.outputs.boot }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          path=root/'synthetic-ci-checkpoint.bin'
+          receipt=root/'synthetic-ci-receipt.txt'
+          assert not path.exists() and not receipt.exists()
+          boot=hashlib.sha256(pathlib.Path('/proc/sys/kernel/random/boot_id').read_bytes()).hexdigest()
+          prev=os.environ['PREVIOUS_BOOT']
+          assert re.fullmatch('[a-f0-9]{64}',prev) and prev!=boot
+          hx=os.environ['CHECKPOINT']
+          assert re.fullmatch('[a-f0-9]{86}',hx)
+          raw=bytes.fromhex(hx)
+          assert raw.startswith(b'SYNTHETIC-CI-CHECKPOINT-V1\n')
+          expected=os.environ['DIGEST']
+          digest=lambda x: hashlib.sha256(x).hexdigest()
+          assert digest(raw[:-1]+bytes([raw[-1]^1]))!=expected
+          assert digest(raw)==expected
+          with path.open('xb') as f:
+              f.write(raw)
+              f.flush()
+              os.fsync(f.fileno())
+          assert digest(path.read_bytes())==expected
+          with receipt.open('x') as f:
+              f.write(expected+'\n')
+          print('CROSS-VM PASS: boot different; checkpoint absent initially; tamper rejected; exact bytes restored')
+          PY
