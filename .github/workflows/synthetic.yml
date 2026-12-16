@@ -1,0 +1,21 @@
+name: Test sintetico del verificatore di checkpoint
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  checkpoint:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Test singolo, nessun artefatto
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q "$RUNNER_TEMP/synthetic"
+          cd "$RUNNER_TEMP/synthetic"
+          git -c credential.helper= fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash ci-smoke.sh
