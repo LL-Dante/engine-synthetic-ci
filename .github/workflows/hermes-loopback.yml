@@ -1,0 +1,102 @@
+name: Synthetic Hermes loopback integration CI
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Pinned CPU model and Hermes integration smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker info --format '{{.CgroupVersion}}')" = 2
+          test "$(nproc)" -ge 4
+          test "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 10000000
+          test "$(df --output=avail -B1 "$RUNNER_TEMP" | tail -1)" -gt 6000000000
+          d=$(mktemp -d)
+          chmod 755 "$d"
+          cd "$d"
+          trap 'docker rm -f hermes-loopback-test >/dev/null 2>&1 || true; rm -rf "$d"' EXIT
+          mkdir runtime build
+          curl -fsSL --retry 1 --max-time 120 --max-filesize 2100000000 -o model.gguf https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/Qwen3-1.7B-Q8_0.gguf
+          echo '061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a  model.gguf' | sha256sum -c
+          curl -fsSL --retry 1 --max-time 60 -o llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-bin-ubuntu-x64.tar.gz
+          echo '59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b  llama.tar.gz' | sha256sum -c
+          tar -xf llama.tar.gz -C runtime
+          curl -fsSL --retry 1 --max-time 60 -o uv.tar.gz https://github.com/astral-sh/uv/releases/download/0.13.17/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo 'aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c  uv.tar.gz' | sha256sum -c
+          tar -xf uv.tar.gz --strip-components=1 -C build uv-x86_64-unknown-linux-gnu/uv
+          cat > build/Dockerfile <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends git libgomp1 ca-certificates && rm -rf /var/lib/apt/lists/*
+          COPY uv /usr/local/bin/uv
+          ENV UV_NO_CONFIG=1 UV_PYTHON_DOWNLOADS=never
+          RUN git init /opt/hermes && cd /opt/hermes && git -c credential.helper= fetch --depth 1 https://github.com/NousResearch/hermes-agent.git e84079c39520fd83a678a41cbeaab2c01dc4c114 && git checkout --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = e84079c39520fd83a678a41cbeaab2c01dc4c114 && sha256sum uv.lock && uv sync --frozen --no-dev --python /usr/local/bin/python3
+          DOCKER
+          timeout 90s docker pull --quiet python:3.14-slim
+          base=$(docker image inspect --format '{{index .RepoDigests 0}}' python:3.14-slim)
+          echo "BASE=$base"
+          timeout 300s docker build --build-arg "BASE=$base" -t synthetic-hermes:smoke build
+          image=$(docker image inspect --format '{{.Id}}' synthetic-hermes:smoke)
+          echo "HERMES INSTALLED IMAGE=$image"
+          cat > smoke.py <<'PY'
+          import json,os,pathlib,re,subprocess,sys,time,urllib.request
+          C=pathlib.Path('/sys/fs/cgroup')
+          assert set(os.listdir('/sys/class/net'))=={'lo'}
+          assert not pathlib.Path('/var/run/docker.sock').exists()
+          assert not pathlib.Path('/dev/nvidia0').exists()
+          assert len(os.sched_getaffinity(0))==4
+          assert (C/'memory.max').read_text().strip()==str(8*1024**3)
+          assert (C/'memory.swap.max').read_text().strip()=='0'
+          assert (C/'pids.max').read_text().strip()=='64'
+          runner=next(pathlib.Path('/runtime').rglob('llama-server'))
+          os.environ['LD_LIBRARY_PATH']=str(runner.parent)
+          os.environ['HOME']='/scratch'
+          os.environ['HERMES_HOME']='/scratch/hermes'
+          os.environ['XDG_CACHE_HOME']='/scratch/cache'
+          os.environ['DO_NOT_TRACK']='1'
+          os.chdir('/scratch')
+          addr='http://127.0.0.1:8080'
+          def alive():
+              try:
+                  with urllib.request.urlopen(addr+'/health',timeout=.4) as f:
+                      return f.status==200
+              except OSError:return False
+          def call(timeout):
+              cli=['/opt/hermes/.venv/bin/hermes','chat','--safe-mode','--provider','custom',
+                   '--base-url',addr+'/v1','--api-key','local-placeholder','--model','qwen3-1.7b',
+                   '--max-turns','1','-q','Reply with exactly CANARY_42 and no other text.']
+              return subprocess.run(cli,capture_output=True,text=True,timeout=timeout)
+          with open('/scratch/server.log','w') as log:
+              p=subprocess.Popen([str(runner),'-m','/model.gguf','--alias','qwen3-1.7b','-ngl','0','-c','4096','-t','4','--host','127.0.0.1','--port','8080','--jinja'],stdout=log,stderr=log)
+              try:
+                  until=time.monotonic()+70
+                  while not alive():
+                      if p.poll() is not None or time.monotonic()>=until: raise RuntimeError('llama-server did not become ready')
+                      time.sleep(.25)
+                  print('LOCAL MODEL READY: llama.cpp CPU; same workload cgroup',flush=True)
+                  a=call(90)
+                  print('HERMES ONLINE exit='+str(a.returncode),flush=True)
+                  if a.returncode or not re.search(r'(?m)^\s*CANARY_42\s*$',a.stdout):
+                      print((a.stdout+'\n'+a.stderr)[-4200:])
+                      raise RuntimeError('Hermes did not return expected final canary')
+                  print('HERMES LOCAL CANARY PASS',flush=True)
+              finally:
+                  if p.poll() is None:p.terminate()
+                  try:p.wait(timeout=5)
+                  except subprocess.TimeoutExpired:p.kill();p.wait(timeout=5)
+                  print(pathlib.Path('/scratch/server.log').read_text(errors='replace')[-3500:])
+          assert not alive()
+          b=call(30)
+          print('HERMES OFFLINE exit='+str(b.returncode))
+          assert b.returncode!=0 and not re.search(r'(?m)^\s*CANARY_42\s*$',b.stdout)
+          print('HERMES FAIL CLOSED PASS')
+          for n in ('cpu.stat','memory.peak','pids.peak'):
+              print(n,(C/n).read_text().strip())
+          PY
+          chmod 644 model.gguf smoke.py
+          timeout 220s docker run --pull=never --rm --name hermes-loopback-test --init --network none --ipc none --cgroupns private --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --cpus 4 --memory 8g --memory-swap 8g --pids-limit 64 --tmpfs /scratch:rw,noexec,nosuid,nodev,size=1g,mode=1777 --mount "type=bind,source=$d/model.gguf,target=/model.gguf,readonly" --mount "type=bind,source=$d/runtime,target=/runtime,readonly" --mount "type=bind,source=$d/smoke.py,target=/smoke.py,readonly" "$image" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -IB /smoke.py
